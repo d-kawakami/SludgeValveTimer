@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 配管 -->
+    <path
+        android:fillColor="#7C8A98"
+        android:pathData="M18,62h72v12h-72z" />
+    <!-- フランジ -->
+    <path
+        android:fillColor="#B8C4CF"
+        android:pathData="M26,56h6v24h-6z" />
+    <path
+        android:fillColor="#B8C4CF"
+        android:pathData="M76,56h6v24h-6z" />
+    <!-- 弁本体 -->
+    <path
+        android:fillColor="#D5DEE6"
+        android:pathData="M38,58h32v20h-32z" />
+    <!-- ボンネット -->
+    <path
+        android:fillColor="#9AA7B4"
+        android:pathData="M48,44h12v14h-12z" />
+    <!-- 弁棒 -->
+    <path
+        android:fillColor="#EFF3F7"
+        android:pathData="M52,32h4v12h-4z" />
+    <!-- ハンドル（赤） -->
+    <path
+        android:fillColor="#FF2D2D"
+        android:pathData="M34,26h40a3,3 0 0 1 3,3v3a3,3 0 0 1 -3,3h-40a3,3 0 0 1 -3,-3v-3a3,3 0 0 1 3,-3z" />
+</vector>
