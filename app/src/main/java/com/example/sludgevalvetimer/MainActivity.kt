@@ -1,19 +1,25 @@
 package com.example.sludgevalvetimer
 
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -21,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -28,14 +35,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-// ===== 設定：バルブ一覧と1行あたりの個数（台数が違う場合はここだけ変更） =====
-private val VALVES = listOf(
-    "x1", "x2", "x3", "x4", "x5", "x6",
-    "y1", "y2", "y3", "y4", "y5", "y6",
-)
-private const val COLUMNS = 6          // 1行に並べる個数
-private const val DEFAULT_CYCLE_MIN = 3 // 初期サイクル(分)
-private const val WARN_BEFORE_MS = 10_000L // 切替の何ミリ秒前に予告音を鳴らすか
+// ===== 固定設定 =====
+private val ROW_PREFIX = listOf("x", "y", "z")   // 行ごとの名前（最大3行: x1.. / y1.. / z1..）
+private const val MAX_COLS = 8                    // 最大列数
+private const val DEFAULT_ROWS = 2                // 初期値: 2行
+private const val DEFAULT_COLS = 6                // 初期値: 6列（=12個）
+private const val DEFAULT_CYCLE_MIN = 3           // 初期サイクル(分)
+private const val WARN_BEFORE_MS = 10_000L        // 切替の何ミリ秒前に予告音を鳴らすか
+
+// 音の高さ(Hz)。-1 は「2音交互（サイレン風）」。2000〜4000Hzは騒音の中でも通りやすい帯域
+private val PITCHES = listOf(1000, 2000, 3000, 4000, -1)
+private const val DEFAULT_PITCH = 3000
+private const val DEFAULT_BEEPS = 3
+
+// 音量（波形の振幅に掛ける係数。端末のアラーム音量に対する相対値）
+private val VOLUMES = listOf(1.0f, 0.5f, 0.25f, 0.1f, 0f)
+private val VOLUME_LABELS = listOf("最大", "大", "中", "小", "消音")
+private const val DEFAULT_VOLUME_INDEX = 0
+
+// バイブレーション: 0=オフ 1=弱(短め) 2=強(長め)
+private val VIBE_LABELS = listOf("オフ", "弱", "強")
+private const val DEFAULT_VIBE_INDEX = 0
+
+private fun pitchLabel(hz: Int) = when (hz) {
+    1000 -> "1000Hz 低"
+    2000 -> "2000Hz 中"
+    3000 -> "3000Hz 高"
+    4000 -> "4000Hz 最高"
+    else -> "2音交互"
+}
 
 // ===== 色 =====
 private val ColBg = Color(0xFF101418)
@@ -60,11 +88,89 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun beep(tone: Int, ms: Int) {
+/**
+ * 矩形波のビープ音を自前で生成して鳴らす（アラーム音量）。
+ * 矩形波は純音より耳に刺さりやすく、騒音下でも聞き取りやすい。
+ * freq < 0 のときは 2000Hz / 3500Hz を交互に鳴らす。
+ */
+private fun playBeeps(freq: Int, count: Int, beepMs: Int, gapMs: Int, volume: Float) {
+    if (volume <= 0f) return // 消音
+    Thread {
+        try {
+            val rate = 44100
+            val beepN = rate * beepMs / 1000
+            val gapN = rate * gapMs / 1000
+            val total = (beepN + gapN) * count
+            val buf = ShortArray(total)
+            val ramp = rate / 200 // 5msのフェード(クリック音防止)
+            for (b in 0 until count) {
+                val f = if (freq < 0) (if (b % 2 == 0) 2000 else 3500) else freq
+                val period = rate.toDouble() / f
+                val off = b * (beepN + gapN)
+                for (i in 0 until beepN) {
+                    val phase = (i % period) / period
+                    val s = if (phase < 0.5) 1.0 else -1.0
+                    val env = minOf(1.0, i.toDouble() / ramp, (beepN - i).toDouble() / ramp)
+                    buf[off + i] = (s * env * 28000 * volume).toInt().toShort()
+                }
+            }
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(total * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(buf, 0, total)
+            track.play()
+            Thread.sleep(total * 1000L / rate + 300)
+            track.release()
+        } catch (_: Exception) {
+        }
+    }.start()
+}
+
+/**
+ * バイブレーション。pulses回、level=1は短め(250ms)、level=2は長め(700ms)で振動する。
+ * 音量設定とは独立しており、消音でも動作する。
+ * 権限(VIBRATE)が無い場合や振動非対応の端末では、何もせず終了する。
+ */
+@Suppress("DEPRECATION")
+private fun vibrate(ctx: Context, level: Int, pulses: Int) {
+    if (level <= 0) return
     try {
-        val tg = ToneGenerator(AudioManager.STREAM_ALARM, 100)
-        tg.startTone(tone, ms)
-        Handler(Looper.getMainLooper()).postDelayed({ tg.release() }, ms + 300L)
+        val vib: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+        } else {
+            ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+        if (!vib.hasVibrator()) return
+        val onMs = if (level == 1) 250L else 700L
+        val offMs = 200L
+        // 波形パターン: [待ち, 振動, 休み, 振動, …]
+        val t = LongArray(pulses * 2)
+        for (i in 0 until pulses) {
+            t[i * 2] = if (i == 0) 0L else offMs
+            t[i * 2 + 1] = onMs
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vib.vibrate(
+                VibrationEffect.createWaveform(t, -1),
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build(),
+            )
+        } else {
+            vib.vibrate(t, -1)
+        }
     } catch (_: Exception) {
     }
 }
@@ -81,10 +187,46 @@ private fun fmtHMS(ms: Long): String {
 
 @Composable
 fun ValveGuideScreen() {
-    val n = VALVES.size
-    var startIndex by rememberSaveable { mutableIntStateOf(0) }
-    var cycleMin by rememberSaveable { mutableIntStateOf(DEFAULT_CYCLE_MIN) }
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("valve_settings", Context.MODE_PRIVATE) }
+
+    // ---- 保存される設定（次回起動時も復元） ----
+    var rows by rememberSaveable { mutableIntStateOf(prefs.getInt("rows", DEFAULT_ROWS).coerceIn(1, ROW_PREFIX.size)) }
+    var cols by rememberSaveable { mutableIntStateOf(prefs.getInt("cols", DEFAULT_COLS).coerceIn(1, MAX_COLS)) }
+    var startIndex by rememberSaveable { mutableIntStateOf(prefs.getInt("startIndex", 0).coerceAtLeast(0)) }
+    var cycleMin by rememberSaveable { mutableIntStateOf(prefs.getInt("cycleMin", DEFAULT_CYCLE_MIN).coerceIn(1, 60)) }
+    var pitch by rememberSaveable {
+        mutableIntStateOf(prefs.getInt("pitch", DEFAULT_PITCH).let { if (it in PITCHES) it else DEFAULT_PITCH })
+    }
+    var beeps by rememberSaveable { mutableIntStateOf(prefs.getInt("beeps", DEFAULT_BEEPS).coerceIn(1, 5)) }
+    var volumeIdx by rememberSaveable {
+        mutableIntStateOf(prefs.getInt("volumeIdx", DEFAULT_VOLUME_INDEX).coerceIn(0, VOLUMES.size - 1))
+    }
+    val volume = VOLUMES[volumeIdx]
+    var vibeIdx by rememberSaveable {
+        mutableIntStateOf(prefs.getInt("vibeIdx", DEFAULT_VIBE_INDEX).coerceIn(0, VIBE_LABELS.size - 1))
+    }
+
+    LaunchedEffect(rows, cols, startIndex, cycleMin, pitch, beeps, volumeIdx, vibeIdx) {
+        prefs.edit()
+            .putInt("rows", rows).putInt("cols", cols)
+            .putInt("startIndex", startIndex).putInt("cycleMin", cycleMin)
+            .putInt("pitch", pitch).putInt("beeps", beeps)
+            .putInt("volumeIdx", volumeIdx).putInt("vibeIdx", vibeIdx)
+            .apply()
+    }
+
+    // ---- バルブ一覧(行×列から生成。行優先: x1,x2,…,y1,y2,…) ----
+    val valves = remember(rows, cols) {
+        buildList { for (r in 0 until rows) for (c in 1..cols) add("${ROW_PREFIX[r]}$c") }
+    }
+    val n = valves.size
+    val start = startIndex.coerceIn(0, n - 1)
+
+    // ---- 実行状態 ----
     var startedAt by rememberSaveable { mutableLongStateOf(-1L) } // -1 = 停止中
+    var lastBeepStep by rememberSaveable { mutableIntStateOf(0) }
+    var lastWarnStep by rememberSaveable { mutableIntStateOf(-1) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var showStopDialog by remember { mutableStateOf(false) }
     val running = startedAt >= 0
@@ -107,18 +249,27 @@ fun ValveGuideScreen() {
     val cycleMs = cycleMin * 60_000L
     val elapsed = if (running) (now - startedAt).coerceAtLeast(0L) else 0L
     val step = (elapsed / cycleMs).toInt()
-    val current = if (running) (startIndex + step) % n else -1
-    val next = if (running) (current + 1) % n else startIndex
+    val current = if (running) (start + step) % n else -1
+    val next = if (running) (current + 1) % n else start
     val inCycle = elapsed % cycleMs
     val remaining = cycleMs - inCycle
     val warn = running && cycleMs > WARN_BEFORE_MS * 2 && remaining <= WARN_BEFORE_MS
 
-    // 音：切替時は長め、切替10秒前は短い予告音
+    // 切替時の音（画面回転などで二重に鳴らないよう、最後に鳴らしたステップを記録）
     LaunchedEffect(step, running) {
-        if (running && step > 0) beep(ToneGenerator.TONE_PROP_BEEP2, 700)
+        if (running && step > lastBeepStep) {
+            lastBeepStep = step
+            playBeeps(pitch, beeps, 250, 120, volume)
+            vibrate(ctx, vibeIdx, beeps)
+        }
     }
-    LaunchedEffect(warn) {
-        if (warn) beep(ToneGenerator.TONE_PROP_BEEP, 200)
+    // 切替10秒前の予告音（短く1回）
+    LaunchedEffect(warn, step) {
+        if (warn && lastWarnStep != step) {
+            lastWarnStep = step
+            playBeeps(pitch, 1, 150, 0, volume)
+            vibrate(ctx, vibeIdx, 1)
+        }
     }
 
     Column(
@@ -135,7 +286,7 @@ fun ValveGuideScreen() {
                     Column(Modifier.weight(1f)) {
                         Text(if (running) "いま開けるバルブ" else "待機中（開始バルブ）", color = ColSub, fontSize = 14.sp)
                         Text(
-                            VALVES[if (running) current else startIndex],
+                            valves[if (running) current else start],
                             color = if (running) ColRed else ColSub,
                             fontSize = 88.sp,
                             fontWeight = FontWeight.Bold,
@@ -145,7 +296,7 @@ fun ValveGuideScreen() {
                     Column(horizontalAlignment = Alignment.End) {
                         Text("次のバルブ", color = ColSub, fontSize = 14.sp)
                         Text(
-                            VALVES[next],
+                            valves[next],
                             color = ColAmber,
                             fontSize = 48.sp,
                             fontWeight = FontWeight.Bold,
@@ -182,7 +333,7 @@ fun ValveGuideScreen() {
         // ---- バルブ一覧 ----
         Card(colors = CardDefaults.cardColors(containerColor = ColCard), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                VALVES.indices.chunked(COLUMNS).forEach { rowIdx ->
+                valves.indices.chunked(cols).forEach { rowIdx ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         rowIdx.forEach { i ->
                             val st = when {
@@ -190,9 +341,9 @@ fun ValveGuideScreen() {
                                 i == next -> 1
                                 else -> 0
                             }
-                            ValveDot(VALVES[i], st, Modifier.weight(1f))
+                            ValveDot(valves[i], st, if (cols >= 7) 13 else 15, Modifier.weight(1f))
                         }
-                        repeat(COLUMNS - rowIdx.size) { Spacer(Modifier.weight(1f)) }
+                        repeat(cols - rowIdx.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -203,38 +354,86 @@ fun ValveGuideScreen() {
             }
         }
 
-        // ---- 設定 ----
-        Card(colors = CardDefaults.cardColors(containerColor = ColCard), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("開始バルブ", color = ColText, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                    Picker(
-                        label = VALVES[startIndex],
-                        enabled = !running,
-                        items = VALVES.indices.toList(),
-                        itemLabel = { VALVES[it] },
-                        onSelect = { startIndex = it },
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("サイクル", color = ColText, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                    Picker(
-                        label = "$cycleMin 分",
-                        enabled = !running,
-                        items = (1..60).toList(),
-                        itemLabel = { "$it 分" },
-                        onSelect = { cycleMin = it },
-                    )
+        // ---- 設定（停止中のみ表示。画面が小さい場合はスクロール） ----
+        Column(
+            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (!running) {
+                Card(colors = CardDefaults.cardColors(containerColor = ColCard), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("設定（変更は自動保存されます）", color = ColSub, fontSize = 13.sp)
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Labeled("開始バルブ", Modifier.weight(1f)) {
+                                Picker(valves[start], valves.indices.toList(), { valves[it] }) { startIndex = it }
+                            }
+                            Labeled("サイクル", Modifier.weight(1f)) {
+                                Picker("$cycleMin 分", (1..60).toList(), { "$it 分" }) { cycleMin = it }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Labeled("行数", Modifier.weight(1f)) {
+                                Picker("$rows 行", (1..ROW_PREFIX.size).toList(), { "$it 行" }) { rows = it }
+                            }
+                            Labeled("列数", Modifier.weight(1f)) {
+                                Picker("$cols 列", (1..MAX_COLS).toList(), { "$it 列" }) { cols = it }
+                            }
+                        }
+                        Text(
+                            "バルブ数: ${n}個（" +
+                                    ROW_PREFIX.take(rows).joinToString("、") { "${it}1〜${it}$cols" } + "）",
+                            color = ColSub, fontSize = 13.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Labeled("音の高さ", Modifier.weight(1f)) {
+                                Picker(pitchLabel(pitch), PITCHES, { pitchLabel(it) }) { pitch = it }
+                            }
+                            Labeled("切替時の回数", Modifier.weight(1f)) {
+                                Picker("$beeps 回", (1..5).toList(), { "$it 回" }) { beeps = it }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Labeled("音量", Modifier.weight(1f)) {
+                                Picker(
+                                    VOLUME_LABELS[volumeIdx],
+                                    VOLUMES.indices.toList(),
+                                    { VOLUME_LABELS[it] },
+                                ) { volumeIdx = it }
+                            }
+                            Labeled("バイブレーション", Modifier.weight(1f)) {
+                                Picker(
+                                    VIBE_LABELS[vibeIdx],
+                                    VIBE_LABELS.indices.toList(),
+                                    { VIBE_LABELS[it] },
+                                ) { vibeIdx = it }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                playBeeps(pitch, beeps, 250, 120, volume)
+                                vibrate(ctx, vibeIdx, beeps)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("♪ テスト（音とバイブ）", fontSize = 18.sp, maxLines = 1) }
+                        Text(
+                            "音量は端末のアラーム音量に対する割合です。端末側のアラーム音量も上げてください。",
+                            color = ColSub, fontSize = 12.sp,
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(Modifier.weight(1f))
-
         // ---- 開始/停止 ----
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
-                onClick = { startedAt = SystemClock.elapsedRealtime(); now = startedAt },
+                onClick = {
+                    lastBeepStep = 0
+                    lastWarnStep = -1
+                    startedAt = SystemClock.elapsedRealtime()
+                    now = startedAt
+                },
                 enabled = !running,
                 colors = ButtonDefaults.buttonColors(containerColor = ColGreen, disabledContainerColor = ColOff),
                 modifier = Modifier.weight(1f).height(64.dp),
@@ -266,7 +465,7 @@ fun ValveGuideScreen() {
 
 /** state: 0=その他 1=次 2=現在 */
 @Composable
-private fun ValveDot(label: String, state: Int, modifier: Modifier = Modifier) {
+private fun ValveDot(label: String, state: Int, textSp: Int, modifier: Modifier = Modifier) {
     val bg = if (state == 2) ColRed else ColOff
     var m = modifier.aspectRatio(1f).clip(CircleShape).background(bg)
     if (state == 1) m = m.border(BorderStroke(4.dp, ColAmber), CircleShape)
@@ -275,7 +474,7 @@ private fun ValveDot(label: String, state: Int, modifier: Modifier = Modifier) {
         Text(
             label,
             color = if (state == 0) ColSub else Color.White,
-            fontSize = 15.sp,
+            fontSize = textSp.sp,
             fontWeight = if (state == 0) FontWeight.Normal else FontWeight.Bold,
         )
     }
@@ -291,17 +490,24 @@ private fun Legend(color: Color, text: String) {
 }
 
 @Composable
+private fun Labeled(label: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Column(modifier) {
+        Text(label, color = ColSub, fontSize = 12.sp)
+        content()
+    }
+}
+
+@Composable
 private fun <T> Picker(
     label: String,
-    enabled: Boolean,
     items: List<T>,
     itemLabel: (T) -> String,
     onSelect: (T) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
-    Box {
-        OutlinedButton(onClick = { open = true }, enabled = enabled) {
-            Text("$label ▼", fontSize = 20.sp)
+    Box(Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
+            Text("$label ▼", fontSize = 18.sp, maxLines = 1)
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             items.forEach {
