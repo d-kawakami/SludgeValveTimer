@@ -3,6 +3,19 @@
 制御コントローラを停止して点検する際に、汚泥引き抜きバルブを人力で順に開閉するための、リファレンスガイド用Androidアプリです。
 画面を見ながら「いま開けるバルブ」と「次のバルブ」を確認できます。
 
+## 画面例
+
+<table>
+  <tr>
+    <td align="center"><b>開始したとき（動作中）</b></td>
+    <td align="center"><b>停止したとき（待機中）</b></td>
+  </tr>
+  <tr>
+    <td><img src="doc/home_on.jpg" alt="動作中の画面" width="300"></td>
+    <td><img src="doc/home_off.jpg" alt="待機中の画面" width="300"></td>
+  </tr>
+</table>
+
 ## 機能
 
 - 開始バルブから x1 → x2 → … → y7 → x1 … の順に、サイクル時間ごとに自動で切り替え
